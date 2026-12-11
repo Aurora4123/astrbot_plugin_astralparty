@@ -4,7 +4,9 @@ import importlib
 import logging
 import sys
 import types
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -109,10 +111,81 @@ def test_download_cache_and_failed_resource_backoff(tmp_path):
     "http://patchwiki.biligame.com/images/starengine/a.png",
     "https://evil.example/images/starengine/a.png",
     "https://patchwiki.biligame.com.evil.example/images/starengine/a.png",
+    "https://patchwiki.biligame.com:444/images/starengine/a.png",
+    "https://user@patchwiki.biligame.com/images/starengine/a.png",
+    "https://patchwiki.biligame.com:invalid/images/starengine/a.png",
+    "https://[broken/images/starengine/a.png",
+    "https://patchwiki.biligame.com/other/a.png",
     "file:///etc/passwd",
 ])
 def test_rejects_untrusted_avatar_urls(url):
     assert not cards.trusted_avatar_url(url)
+
+
+def test_avatar_download_uses_only_validated_url_and_declines_redirects(monkeypatch):
+    url = "https://patchwiki.biligame.com/images/starengine/fixture.png"
+    sample = (cards.ASSET_ROOT / "122.png").read_bytes()
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def geturl(self):
+            return url
+
+        def read(self, size):
+            assert size == cards.MAX_IMAGE_BYTES + 1
+            return sample
+
+    class Opener:
+        def __init__(self, handler):
+            self.handler = handler
+
+        def open(self, request, timeout):
+            seen["url"] = request.full_url
+            seen["timeout"] = timeout
+            return Response()
+
+    def build_opener(handler):
+        seen["handler"] = handler
+        return Opener(handler)
+
+    monkeypatch.setattr(cards, "build_opener", build_opener)
+    assert cards.download_avatar(url) == sample
+    assert seen["url"] == url and seen["timeout"] == 6
+    assert isinstance(seen["handler"], cards._NoRedirectHandler)
+    # A redirect to an unrelated fixture host is declined before another open.
+    assert seen["handler"].redirect_request(
+        None, None, 302, "redirect", {}, "https://avatar-cdn.example.invalid/image.png"
+    ) is None
+
+
+def test_declined_redirect_falls_back_to_placeholder_without_network(monkeypatch, tmp_path):
+    url = "https://patchwiki.biligame.com/images/starengine/fixture.png"
+    avatar = {"id": "new", "name": "Fixture", "title": "Offline", "avatar_url": url}
+    opened = []
+
+    class RedirectOpener:
+        def __init__(self, handler):
+            self.handler = handler
+
+        def open(self, request, timeout):
+            opened.append(request.full_url)
+            assert self.handler.redirect_request(
+                request, None, 302, "redirect", {},
+                "https://avatar-cdn.example.invalid/image.png",
+            ) is None
+            raise HTTPError(request.full_url, 302, "redirect declined", {}, BytesIO())
+
+    monkeypatch.setattr(cards, "build_opener", lambda handler: RedirectOpener(handler))
+    cache = cards.AvatarCache(tmp_path)
+    assert cache._load(avatar) == ""
+    assert cache._load(avatar) == ""
+    assert opened == [url]
 
 
 def load_plugin(monkeypatch, tmp_path):

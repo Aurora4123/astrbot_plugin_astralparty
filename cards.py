@@ -6,7 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .catalog import now_cst
 from .roles import ROLE_LABELS, composition_label
@@ -21,10 +21,20 @@ MAX_IMAGE_BYTES = 1024 * 1024
 def trusted_avatar_url(url):
     if not isinstance(url, str):
         return False
-    parsed = urlparse(url)
-    return (parsed.scheme == "https" and parsed.hostname == "patchwiki.biligame.com"
-            and parsed.port in (None, 443) and not parsed.username
-            and not parsed.password and parsed.path.startswith("/images/starengine/"))
+    try:
+        parsed = urlparse(url)
+        return (parsed.scheme == "https" and parsed.hostname == "patchwiki.biligame.com"
+                and parsed.port in (None, 443) and not parsed.username
+                and not parsed.password and parsed.path.startswith("/images/starengine/"))
+    except ValueError:
+        return False
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Keep avatar fetches on the validated URL; redirects use the placeholder."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def image_mime(body):
@@ -45,7 +55,9 @@ def download_avatar(url):
     if not trusted_avatar_url(url):
         raise ValueError("Untrusted avatar host")
     request = Request(url, headers={"User-Agent": "AstralPartyCatalog/1.2"})
-    with urlopen(request, timeout=6) as response:
+    # urllib's default opener follows redirects before exposing the final URL,
+    # which can contact an untrusted destination. Decline redirects instead.
+    with build_opener(_NoRedirectHandler()).open(request, timeout=6) as response:
         if not trusted_avatar_url(response.geturl()):
             raise ValueError("Untrusted avatar redirect")
         body = response.read(MAX_IMAGE_BYTES + 1)
